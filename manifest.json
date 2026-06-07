@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Fairy",
+  "version": "1.0.0",
+  "description": "AI chat side panel powered by 9router",
+  "permissions": ["sidePanel", "storage", "tabs", "scripting"],
+  "host_permissions": ["<all_urls>"],
+  "action": {
+    "default_icon": "icons/fairy-logo.png",
+    "default_title": "Open Fairy Chat"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "sidebar.html"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "icons": {
+    "16": "icons/fairy-logo.png",
+    "48": "icons/fairy-logo.png",
+    "128": "icons/fairy-logo.png"
+  }
+}
