@@ -742,6 +742,52 @@ html, body {
   cursor: not-allowed;
 }
 
+.insert-bar {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.insert-btn {
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  padding: 4px 10px;
+  font-size: 0.75rem;
+  font-family: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  color: #fff;
+  transition: all var(--transition);
+}
+
+.insert-btn.secondary {
+  background: none;
+  color: var(--accent);
+}
+
+.insert-btn:hover {
+  opacity: 0.9;
+}
+
+.insert-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.insert-btn.insert-error {
+  background: none;
+  border-color: var(--error, #c0392b);
+  color: var(--error, #c0392b);
+}
+
+.insert-done {
+  font-size: 0.75rem;
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .code-block pre {
   margin: 0;
   padding: 12px;

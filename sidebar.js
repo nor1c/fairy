@@ -12,38 +12,33 @@
     { label: 'TL;DR', prompt: 'Give me a TL;DR of this page.' },
   ];
 
-  const ADVANCED_SKILLS = [
-    {
-      category: 'Comprehension',
-      items: [
-        { label: 'Break it down', prompt: 'Break down the foundational concepts on this page step-by-step, using examples to build understanding.' },
-        { label: 'Explain simply', prompt: 'Simplify the complex text on this page using analogies suited for a kindergarten level.' },
-        { label: 'Explain slang or jargon', prompt: 'Decode any informal terms, slang, or jargon on this page. Explain their origins, advise on usage, and suggest alternatives.' },
-      ]
-    },
-    {
-      category: 'Analysis',
-      items: [
-        { label: 'Quotes', prompt: 'Highlight notable statements from this page and explain why each one matters.' },
-        { label: 'Action items', prompt: 'Scan this page for tasks and generate a list of actions, owners, and status.' },
-        { label: 'Opposing view', prompt: 'Note the valid points of the argument on this page and build a respectful counter-argument.' },
-        { label: 'Summarize as Table', prompt: 'Extract recurring data from this page to create a clean and organized tabular format.' },
-        { label: 'Build timeline', prompt: 'Identify dates on this page and build a chronological sequence of events.' },
-        { label: 'Check reading level', prompt: 'Estimate the grade level of the content on this page to help determine the intended audience.' },
-        { label: "What's in this?", prompt: 'Create an infographic-style breakdown for the recipe or product described on this page.' },
-      ]
-    },
-    {
-      category: 'Writing',
-      items: [
-        { label: 'Executive summary', prompt: 'Condense this page by front-loading results and cutting content for a scannable overview.' },
-        { label: 'Rewrite friendly', prompt: 'Rewrite the text on this page with a friendly tone. Soften language with transitions and turn commands into polite requests.' },
-        { label: 'Shorten text', prompt: 'Cut the word count of this page by half, removing filler and redundancy while keeping the meaning.' },
-        { label: 'Correct grammar', prompt: 'Fix grammar, spelling, and punctuation on this page while keeping the original tone and voice.' },
-        { label: 'Suggest replies', prompt: 'Analyze the tone of this page and offer three replies: a quick note, a full answer, and a diplomatic response.' },
-      ]
-    }
-  ];
+  const CONTEXT_PROMPTS = {
+    'fairy-selection-ask':       text => `Answer this question or explain the following:\n\n"${text}"`,
+    'fairy-selection-summarize': text => `Summarize the following text concisely:\n\n"${text}"`,
+    'fairy-selection-translate': text => `Translate the following text to English:\n\n"${text}"`,
+    'fairy-selection-explain':   text => `Explain the following in simple terms:\n\n"${text}"`,
+    'fairy-selection-factcheck':    text => `Fact-check the following claims. For each claim, assess credibility, identify potential misinformation, and provide counter-evidence or corrections:\n\n"${text}"`,
+    'fairy-link-summarize':         url  => `Summarize the content of this page: ${url}\n\nFetch and analyze the page, then provide a concise summary.`,
+    'fairy-link-explain':        url  => `Explain the key concepts on this page: ${url}\n\nFetch and analyze the page, then break down the main ideas.`,
+    'fairy-page-summarize':      ()   => `Summarize this page concisely.`,
+    'fairy-page-explain':        ()   => `Explain the key concepts on this page in simple terms.`,
+  };
+
+  const EDIT_PROMPTS = {
+    'fairy-edit-continue':     text => `Continue writing the following text naturally. Output only the continuation, no preamble:\n\n"${text}"`,
+    'fairy-edit-grammar':      text => `Fix the grammar, spelling, and punctuation of the following text. Output only the corrected text, nothing else:\n\n"${text}"`,
+    'fairy-edit-professional': text => `Rewrite the following text in a professional, polished tone. Output only the rewritten text, nothing else:\n\n"${text}"`,
+    'fairy-edit-translate':    text => `Translate the following text to English. Output only the translation, nothing else:\n\n"${text}"`,
+    'fairy-edit-shorten':      text => `Shorten the following text while keeping its meaning. Output only the shortened text, nothing else:\n\n"${text}"`,
+  };
+
+  const IMAGE_PROMPTS = {
+    'fairy-image-describe': 'Describe this image in detail.',
+    'fairy-image-ocr':      'Extract all text visible in this image. Output only the extracted text.',
+    'fairy-image-explain':  'Explain what this chart, diagram, or image shows.',
+  };
+
+  const ADVANCED_SKILLS = self.FAIRY_BUILTIN_SKILLS || [];
 
   const $ = id => document.getElementById(id);
   const $messages = $('messages');
@@ -176,6 +171,9 @@
       const div = addMessage(msg.role, '');
       if (msg.role === 'assistant') {
         renderAssistantContent(div, msg.content);
+      } else if (Array.isArray(msg.content)) {
+        const t = msg.content.find(p => p.type === 'text')?.text || '';
+        div.textContent = `${t}\n[image]`;
       } else {
         div.textContent = msg.content;
       }
@@ -200,7 +198,9 @@
     for (const [tabId, s] of sessions) {
       if (s.chatHistory.length === 0) continue;
       const userMsgs = s.chatHistory.filter(m => m.role === 'user');
-      const preview = userMsgs[0]?.content?.slice(0, 60) || 'Empty session';
+      const firstContent = userMsgs[0]?.content;
+      const previewText = Array.isArray(firstContent) ? (firstContent.find(p => p.type === 'text')?.text || '[image]') : firstContent;
+      const preview = previewText?.slice(0, 60) || 'Empty session';
       const div = document.createElement('div');
       div.className = 'session-item';
       div.dataset.tabId = tabId;
@@ -454,6 +454,44 @@
     }
   });
 
+  // ── Inline-edit insert bar ──
+
+  function renderInsertBar(afterDiv, text, defaultMode, frameId) {
+    const bar = document.createElement('div');
+    bar.className = 'insert-bar';
+    const replaceBtn = document.createElement('button');
+    replaceBtn.className = 'insert-btn';
+    replaceBtn.textContent = defaultMode === 'replace' ? 'Insert (replace selection)' : 'Insert (replace field)';
+    const appendBtn = document.createElement('button');
+    appendBtn.className = 'insert-btn secondary';
+    appendBtn.textContent = 'Append';
+    bar.appendChild(replaceBtn);
+    bar.appendChild(appendBtn);
+    afterDiv.appendChild(bar);
+    scrollToBottom();
+
+    const doInsert = async (mode, btn) => {
+      if (!currentTabId) return;
+      bar.querySelectorAll('button').forEach(b => b.disabled = true);
+      btn.textContent = 'Inserting...';
+      try {
+        const resp = await chrome.runtime.sendMessage({ type: 'WRITEBACK', tabId: currentTabId, frameId, text, mode });
+        if (resp?.error) {
+          btn.textContent = `Error: ${resp.error}`;
+          btn.classList.add('insert-error');
+        } else {
+          bar.innerHTML = '<span class="insert-done">Inserted into page</span>';
+        }
+      } catch (err) {
+        btn.textContent = `Error: ${err.message}`;
+        btn.classList.add('insert-error');
+      }
+    };
+
+    replaceBtn.addEventListener('click', () => doInsert(defaultMode, replaceBtn));
+    appendBtn.addEventListener('click', () => doInsert('append', appendBtn));
+  }
+
   // ── Send message ──
 
   function buildMessages() {
@@ -472,15 +510,18 @@
     ];
   }
 
-  async function sendMessage(userText) {
+  async function sendMessage(userText, opts = {}) {
     if (isStreaming || !userText.trim() || !config) return;
     isStreaming = true;
     $sendBtn.disabled = true;
     updateShortcutState();
 
     const s = getOrCreateSession(currentTabId);
-    s.chatHistory.push({ role: 'user', content: userText });
-    addMessage('user', userText);
+    const userEntry = opts.imageUrl
+      ? { role: 'user', content: [{ type: 'text', text: userText }, { type: 'image_url', image_url: { url: opts.imageUrl } }] }
+      : { role: 'user', content: userText };
+    s.chatHistory.push(userEntry);
+    addMessage('user', opts.imageUrl ? `${userText}\n[image]` : userText);
 
     const messages = buildMessages();
     const assistantDiv = addMessage('assistant', '');
@@ -531,6 +572,9 @@
 
       s.chatHistory.push({ role: 'assistant', content: fullContent });
       saveSession(currentTabId);
+      if (opts.editMode && fullContent.trim()) {
+        renderInsertBar(assistantDiv, fullContent.trim(), opts.editMode, opts.frameId);
+      }
     } catch (err) {
       if (err.name !== 'AbortError') {
         assistantDiv.className = 'message error';
@@ -729,9 +773,90 @@
   }
   $userInput.addEventListener('input', autoResize);
 
+  // ── Context menu action handler ──
+
+  async function handleContextMenuAction(action) {
+    if (action.type.startsWith('fairy-skill-')) {
+      if (!action.skillPrompt) return;
+      if (action.selectedText) {
+        sendMessage(`${action.skillPrompt}\n\n"${action.selectedText}"`);
+      } else {
+        if (currentTabId) await refreshPageContent(currentTabId);
+        sendMessage(action.skillPrompt);
+      }
+      return;
+    }
+
+    if (action.type.startsWith('fairy-edit-')) {
+      const field = action.field || {};
+      if (field.error) { addMessage('error', `Edit failed: ${field.error}`); return; }
+      const builder = EDIT_PROMPTS[action.type];
+      if (!builder) return;
+      const source = field.hasSelection ? field.selText : (field.fieldText || '');
+      if (!source.trim() && action.type !== 'fairy-edit-continue') {
+        addMessage('error', 'The field is empty.');
+        return;
+      }
+      const mode = field.hasSelection ? 'replace' : (action.type === 'fairy-edit-continue' ? 'append' : 'whole');
+      sendMessage(builder(source), { editMode: mode, frameId: action.frameId });
+      return;
+    }
+
+    if (action.type === 'fairy-element-ask') {
+      const el = action.element || {};
+      if (el.error) { addMessage('error', `Could not read element: ${el.error}`); return; }
+      const attrStr = Object.entries(el.attrs || {}).map(([k, v]) => `${k}="${v}"`).join(' ');
+      const desc = `I right-clicked this element on the page. Explain what it is and what it does.\n\nTag: <${el.tag}${attrStr ? ' ' + attrStr : ''}>\nVisible text: ${el.text || '(none)'}\nHTML:\n${el.html || ''}`;
+      sendMessage(desc);
+      return;
+    }
+
+    if (action.type.startsWith('fairy-image-')) {
+      const prompt = IMAGE_PROMPTS[action.type];
+      if (!prompt || !action.srcUrl) return;
+      sendMessage(prompt, { imageUrl: action.srcUrl });
+      return;
+    }
+
+    const builder = CONTEXT_PROMPTS[action.type];
+    if (!builder) return;
+
+    let prompt;
+    if (action.type.startsWith('fairy-selection-')) {
+      if (!action.selectedText) return;
+      prompt = builder(action.selectedText);
+    } else if (action.type.startsWith('fairy-link-')) {
+      if (!action.linkUrl) return;
+      prompt = builder(action.linkUrl);
+    } else if (action.type.startsWith('fairy-page-')) {
+      if (currentTabId) await refreshPageContent(currentTabId);
+      prompt = builder();
+    }
+
+    if (prompt) sendMessage(prompt);
+  }
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'session' && changes.fairy_context_action) {
+      const action = changes.fairy_context_action.newValue;
+      if (action) {
+        chrome.storage.session.remove('fairy_context_action');
+        handleContextMenuAction(action);
+      }
+    }
+  });
+
   // ── Init ──
 
-  loadConfig().then(() => { renderShortcuts(); initTab(); });
+  loadConfig().then(async () => {
+    renderShortcuts();
+    await initTab();
+    const data = await chrome.storage.session.get('fairy_context_action');
+    if (data.fairy_context_action) {
+      chrome.storage.session.remove('fairy_context_action');
+      handleContextMenuAction(data.fairy_context_action);
+    }
+  });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'sync' && changes[STORAGE_KEY]) loadConfig();
   });
