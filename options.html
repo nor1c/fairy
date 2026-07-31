@@ -360,7 +360,11 @@
       display: flex;
       align-items: center;
       gap: 6px;
+      color: var(--text-muted);
     }
+
+    #status[data-state="success"] { color: var(--success); }
+    #status[data-state="error"] { color: var(--error); }
 
     /* Test result */
     #test-result {
@@ -698,8 +702,8 @@
     <div class="field">
       <label for="model">Model</label>
       <div class="dropdown-wrap">
-        <input type="text" id="model" placeholder="Select or type model..." autocomplete="off">
-        <div id="model-list" class="dropdown-list hidden"></div>
+        <input type="text" id="model" placeholder="Select or type model..." autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="model-list" aria-expanded="false">
+        <div id="model-list" class="dropdown-list hidden" role="listbox" aria-label="Available models"></div>
       </div>
       <button id="fetch-models-btn" type="button" class="fetch-btn">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
@@ -724,9 +728,9 @@
       <button id="test-btn" class="btn-secondary">Test Connection</button>
     </div>
 
-    <div id="status"></div>
+    <div id="status" role="status" aria-live="polite"></div>
 
-    <div id="test-result" class="hidden">
+    <div id="test-result" class="hidden" role="status" aria-live="polite">
       <div id="test-steps"></div>
     </div>
   </div>
@@ -748,8 +752,8 @@
   </div>
 
   <!-- Skill Form Modal -->
-  <div id="skill-modal-overlay" class="skill-modal-overlay">
-    <div class="skill-modal">
+  <div id="skill-modal-overlay" class="skill-modal-overlay" aria-hidden="true">
+    <div class="skill-modal" role="dialog" aria-modal="true" aria-labelledby="skill-modal-title">
       <h3 id="skill-modal-title">New Skill</h3>
       <div class="field">
         <label for="skill-label">Skill Name</label>
@@ -770,6 +774,8 @@
     </div>
   </div>
 
+  <script src="skills.js"></script>
+  <script src="helpers.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

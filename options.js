@@ -27,48 +27,24 @@ const $skillSaveBtn = document.getElementById('skill-save-btn');
 let allModels = [];
 let activeIndex = -1;
 let editingSkillId = null;
+let modalReturnFocus = null;
 
-const BUILT_IN_SKILLS = [
-  {
-    category: 'Comprehension',
-    items: [
-      { label: 'Break it down', prompt: 'Break down the foundational concepts on this page step-by-step, using examples to build understanding.' },
-      { label: 'Explain simply', prompt: 'Simplify the complex text on this page using analogies suited for a kindergarten level.' },
-      { label: 'Explain slang or jargon', prompt: 'Decode any informal terms, slang, or jargon on this page. Explain their origins, advise on usage, and suggest alternatives.' },
-    ]
-  },
-  {
-    category: 'Analysis',
-    items: [
-      { label: 'Quotes', prompt: 'Highlight notable statements from this page and explain why each one matters.' },
-      { label: 'Action items', prompt: 'Scan this page for tasks and generate a list of actions, owners, and status.' },
-      { label: 'Opposing view', prompt: 'Note the valid points of the argument on this page and build a respectful counter-argument.' },
-      { label: 'Summarize as Table', prompt: 'Extract recurring data from this page to create a clean and organized tabular format.' },
-      { label: 'Build timeline', prompt: 'Identify dates on this page and build a chronological sequence of events.' },
-      { label: 'Check reading level', prompt: 'Estimate the grade level of the content on this page to help determine the intended audience.' },
-      { label: "What's in this?", prompt: 'Create an infographic-style breakdown for the recipe or product described on this page.' },
-    ]
-  },
-  {
-    category: 'Writing',
-    items: [
-      { label: 'Executive summary', prompt: 'Condense this page by front-loading results and cutting content for a scannable overview.' },
-      { label: 'Rewrite friendly', prompt: 'Rewrite the text on this page with a friendly tone. Soften language with transitions and turn commands into polite requests.' },
-      { label: 'Shorten text', prompt: 'Cut the word count of this page by half, removing filler and redundancy while keeping the meaning.' },
-      { label: 'Correct grammar', prompt: 'Fix grammar, spelling, and punctuation on this page while keeping the original tone and voice.' },
-      { label: 'Suggest replies', prompt: 'Analyze the tone of this page and offer three replies: a quick note, a full answer, and a diplomatic response.' },
-    ]
-  }
-];
+const BUILT_IN_SKILLS = self.FAIRY_BUILTIN_SKILLS || [];
 
 // ── Load / Save ──
 
 async function load() {
-  const data = await chrome.storage.sync.get(STORAGE_KEY);
-  const cfg = data[STORAGE_KEY] || {};
+  const [syncData, localData] = await Promise.all([chrome.storage.sync.get(STORAGE_KEY), chrome.storage.local.get(STORAGE_KEY)]);
+  const cfg = syncData[STORAGE_KEY] || {};
+  const localCfg = localData[STORAGE_KEY] || {};
+  const migratedKey = localCfg.apiKey || cfg.apiKey || '';
+  if (cfg.apiKey !== undefined) {
+    const { apiKey, ...nonSecret } = cfg;
+    await Promise.all([chrome.storage.sync.set({ [STORAGE_KEY]: nonSecret }), chrome.storage.local.set({ [STORAGE_KEY]: { apiKey: migratedKey } })]);
+  }
   $hostUrl.value = cfg.hostUrl || '';
   $model.value = cfg.model || '';
-  $apiKey.value = cfg.apiKey || '';
+  $apiKey.value = migratedKey;
   $instruction.value = cfg.instruction || '';
 }
 
@@ -78,17 +54,21 @@ async function save() {
   const apiKey = $apiKey.value.trim();
   const instruction = $instruction.value.trim();
 
-  if (!hostUrl) { setStatus('Host URL is required', '#c00'); return; }
+  const normalizedHost = self.FAIRY_HELPERS.normalizeEndpoint(hostUrl);
+  if (!normalizedHost) { setStatus('Use HTTPS, or HTTP only for localhost/loopback', '#c00'); return; }
   if (!model) { setStatus('Model is required', '#c00'); return; }
 
-  await chrome.storage.sync.set({ [STORAGE_KEY]: { hostUrl, model, apiKey, instruction } });
+  await Promise.all([
+    chrome.storage.sync.set({ [STORAGE_KEY]: { hostUrl: normalizedHost, model, instruction } }),
+    chrome.storage.local.set({ [STORAGE_KEY]: { apiKey } })
+  ]);
   setStatus('Saved!', '#27ae60');
   setTimeout(() => setStatus(''), 2000);
 }
 
 function setStatus(text, color) {
   $status.textContent = text;
-  $status.style.color = color || '#888';
+  $status.dataset.state = color === '#c00' ? 'error' : color ? 'success' : '';
 }
 
 // ── Model Dropdown ──
@@ -96,7 +76,8 @@ function setStatus(text, color) {
 async function fetchModels() {
   const hostUrl = $hostUrl.value.trim().replace(/\/+$/, '');
   const apiKey = $apiKey.value.trim();
-  if (!hostUrl) { setStatus('Enter Host URL first', '#c00'); return; }
+  const normalizedHost = self.FAIRY_HELPERS.normalizeEndpoint(hostUrl);
+  if (!normalizedHost) { setStatus('Use HTTPS, or HTTP only for localhost/loopback', '#c00'); return; }
 
   $fetchModelsBtn.disabled = true;
   $fetchModelsBtn.textContent = 'Loading...';
@@ -104,7 +85,7 @@ async function fetchModels() {
   try {
     const headers = {};
     if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
-    const res = await fetch(`${hostUrl}/v1/models`, { headers, signal: AbortSignal.timeout(8000) });
+    const res = await fetch(`${normalizedHost}/v1/models`, { headers, signal: AbortSignal.timeout(8000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const body = await res.json();
     allModels = (body.data || []).map(m => ({ id: m.id, owner: m.owned_by || '' }));
@@ -122,12 +103,16 @@ async function fetchModels() {
 }
 
 function renderDropdown(filter) {
-  $modelList.innerHTML = '';
+  $modelList.replaceChildren();
   activeIndex = -1;
 
   if (!allModels.length) {
-    $modelList.innerHTML = '<div class="dropdown-empty">No models loaded. Click "Fetch models".</div>';
+    const empty = document.createElement('div');
+    empty.className = 'dropdown-empty';
+    empty.textContent = 'No models loaded. Click "Fetch models".';
+    $modelList.appendChild(empty);
     $modelList.classList.remove('hidden');
+    $model.setAttribute('aria-expanded', 'true');
     return;
   }
 
@@ -135,33 +120,47 @@ function renderDropdown(filter) {
   const filtered = q ? allModels.filter(m => m.id.toLowerCase().includes(q)) : allModels;
 
   if (!filtered.length) {
-    $modelList.innerHTML = '<div class="dropdown-empty">No matches</div>';
+    const empty = document.createElement('div');
+    empty.className = 'dropdown-empty';
+    empty.textContent = 'No matches';
+    $modelList.appendChild(empty);
     $modelList.classList.remove('hidden');
+    $model.setAttribute('aria-expanded', 'true');
     return;
   }
 
   for (let i = 0; i < filtered.length; i++) {
     const div = document.createElement('div');
     div.className = 'dropdown-item';
+    div.setAttribute('role', 'option');
     div.dataset.index = i;
     div.dataset.id = filtered[i].id;
-    div.innerHTML = `${highlightMatch(filtered[i].id, q)}${filtered[i].owner ? `<span class="owner">${filtered[i].owner}</span>` : ''}`;
+    div.id = `model-option-${i}`;
+    const idText = document.createElement('span');
+    idText.textContent = filtered[i].id;
+    div.appendChild(idText);
+    if (filtered[i].owner) {
+      const owner = document.createElement('span');
+      owner.className = 'owner';
+      owner.textContent = filtered[i].owner;
+      div.appendChild(owner);
+    }
     div.addEventListener('mousedown', (e) => {
       e.preventDefault();
       $model.value = filtered[i].id;
-      $modelList.classList.add('hidden');
+      closeModelList();
     });
     $modelList.appendChild(div);
   }
 
   $modelList.classList.remove('hidden');
+  $model.setAttribute('aria-expanded', 'true');
 }
 
-function highlightMatch(text, query) {
-  if (!query) return text;
-  const idx = text.toLowerCase().indexOf(query);
-  if (idx === -1) return text;
-  return text.slice(0, idx) + '<strong>' + text.slice(idx, idx + query.length) + '</strong>' + text.slice(idx + query.length);
+function closeModelList() {
+  $modelList.classList.add('hidden');
+  $model.setAttribute('aria-expanded', 'false');
+  $model.removeAttribute('aria-activedescendant');
 }
 
 $model.addEventListener('input', () => {
@@ -173,7 +172,7 @@ $model.addEventListener('focus', () => {
 });
 
 $model.addEventListener('blur', () => {
-  setTimeout(() => $modelList.classList.add('hidden'), 150);
+  setTimeout(closeModelList, 150);
 });
 
 $model.addEventListener('keydown', (e) => {
@@ -191,21 +190,27 @@ $model.addEventListener('keydown', (e) => {
   } else if (e.key === 'Enter' && activeIndex >= 0) {
     e.preventDefault();
     $model.value = items[activeIndex].dataset.id;
-    $modelList.classList.add('hidden');
+    closeModelList();
   } else if (e.key === 'Escape') {
-    $modelList.classList.add('hidden');
+    closeModelList();
   }
 });
 
 function updateActive(items) {
-  items.forEach((el, i) => el.classList.toggle('active', i === activeIndex));
-  if (activeIndex >= 0) items[activeIndex].scrollIntoView({ block: 'nearest' });
+  items.forEach((el, i) => {
+    el.classList.toggle('active', i === activeIndex);
+    el.setAttribute('aria-selected', i === activeIndex ? 'true' : 'false');
+  });
+  if (activeIndex >= 0) {
+    $model.setAttribute('aria-activedescendant', items[activeIndex].id);
+    items[activeIndex].scrollIntoView({ block: 'nearest' });
+  }
 }
 
 $fetchModelsBtn.addEventListener('click', fetchModels);
 
 document.addEventListener('click', (e) => {
-  if (!e.target.closest('.dropdown-wrap')) $modelList.classList.add('hidden');
+  if (!e.target.closest('.dropdown-wrap')) closeModelList();
 });
 
 // ── Test Connection ──
@@ -213,7 +218,15 @@ document.addEventListener('click', (e) => {
 function makeStep(label) {
   const row = document.createElement('div');
   row.className = 'test-step';
-  row.innerHTML = `<span class="step-icon">⏳</span><span class="step-label">${label}</span><span class="step-detail"></span>`;
+  const icon = document.createElement('span');
+  icon.className = 'step-icon';
+  icon.textContent = '⏳';
+  const labelEl = document.createElement('span');
+  labelEl.className = 'step-label';
+  labelEl.textContent = label;
+  const detailEl = document.createElement('span');
+  detailEl.className = 'step-detail';
+  row.append(icon, labelEl, detailEl);
   $testSteps.appendChild(row);
   return {
     pass(detail) {
@@ -232,7 +245,8 @@ async function testConnection() {
   const model = $model.value.trim();
   const apiKey = $apiKey.value.trim();
 
-  if (!hostUrl) { setStatus('Enter Host URL first', '#c00'); return; }
+  const normalizedHost = self.FAIRY_HELPERS.normalizeEndpoint(hostUrl);
+  if (!normalizedHost) { setStatus('Use HTTPS, or HTTP only for localhost/loopback', '#c00'); return; }
   if (!model) { setStatus('Enter Model first', '#c00'); return; }
 
   $testResult.classList.remove('hidden');
@@ -246,7 +260,7 @@ async function testConnection() {
   const s1 = makeStep('Host reachable');
   let modelIds = [];
   try {
-    const res = await fetch(`${hostUrl}/v1/models`, { headers, signal: AbortSignal.timeout(5000) });
+    const res = await fetch(`${normalizedHost}/v1/models`, { headers, signal: AbortSignal.timeout(5000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const body = await res.json();
     modelIds = (body.data || []).map(m => m.id);
@@ -270,7 +284,7 @@ async function testConnection() {
   // Step 3: Chat completion
   const s3 = makeStep('Chat completion');
   try {
-    const res = await fetch(`${hostUrl}/v1/chat/completions`, {
+    const res = await fetch(`${normalizedHost}/v1/chat/completions`, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -421,7 +435,9 @@ function openNewSkillModal() {
   $skillLabel.value = '';
   $skillCategory.value = '';
   $skillPrompt.value = '';
+  modalReturnFocus = document.activeElement;
   $skillModalOverlay.classList.add('visible');
+  $skillModalOverlay.setAttribute('aria-hidden', 'false');
   $skillLabel.focus();
 }
 
@@ -435,13 +451,18 @@ async function openEditSkillModal(id) {
   $skillLabel.value = skill.label;
   $skillCategory.value = skill.category || '';
   $skillPrompt.value = skill.prompt;
+  modalReturnFocus = document.activeElement;
   $skillModalOverlay.classList.add('visible');
+  $skillModalOverlay.setAttribute('aria-hidden', 'false');
   $skillLabel.focus();
 }
 
 function closeSkillModal() {
   $skillModalOverlay.classList.remove('visible');
+  $skillModalOverlay.setAttribute('aria-hidden', 'true');
   editingSkillId = null;
+  modalReturnFocus?.focus();
+  modalReturnFocus = null;
 }
 
 async function saveSkill() {
@@ -485,6 +506,15 @@ $skillCancelBtn.addEventListener('click', closeSkillModal);
 $skillSaveBtn.addEventListener('click', saveSkill);
 $skillModalOverlay.addEventListener('click', (e) => {
   if (e.target === $skillModalOverlay) closeSkillModal();
+});
+$skillModalOverlay.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeSkillModal();
+  if (e.key !== 'Tab') return;
+  const focusable = [...$skillModalOverlay.querySelectorAll('button, input, textarea')].filter(el => !el.disabled);
+  if (!focusable.length) return;
+  const first = focusable[0], last = focusable[focusable.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
 });
 
 renderSkillsList();

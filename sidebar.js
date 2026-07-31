@@ -1,7 +1,8 @@
 (() => {
   const STORAGE_KEY = 'fairy_config';
-  const SESSION_KEY = 'fairy_active_tab';
+  const TAB_INFO_PREFIX = 'fairy_tab_';
   const SESSION_PREFIX = 'fairy_session_';
+  const CONTEXT_PREFIX = 'fairy_context_actions_';
   const SKILLS_KEY = 'fairy_skills';
   const SYSTEM_PROMPT = 'You are a helpful AI assistant. Be concise and clear. When you include code, use fenced code blocks with language tags. You can interact with the current page by writing JavaScript code blocks — the user can run them directly on the page.';
 
@@ -93,12 +94,13 @@
   const $sessionList = $('session-list');
   const $newSessionBtn = $('new-session-btn');
 
+  const panelTabId = Number(new URLSearchParams(location.search).get('tabId'));
   let config = null;
-  let currentTabId = null;
+  let currentTabId = Number.isInteger(panelTabId) && panelTabId > 0 ? panelTabId : null;
   let currentTabInfo = null;
   let sessions = new Map(); // tabId -> { chatHistory, pageContext }
-  let isStreaming = false;
-  let abortController = null;
+  let activeRequest = null;
+  const consumingContextTabs = new Set();
   let injectEnabled = true;
   let slashMenuOpen = false;
   let slashMenuItems = [];
@@ -108,8 +110,23 @@
   // ── Config ──
 
   async function loadConfig() {
-    const data = await chrome.storage.sync.get(STORAGE_KEY);
-    config = data[STORAGE_KEY] || null;
+    const [syncData, localData] = await Promise.all([
+      chrome.storage.sync.get(STORAGE_KEY),
+      chrome.storage.local.get(STORAGE_KEY)
+    ]);
+    const synced = syncData[STORAGE_KEY] || null;
+    const localKey = localData[STORAGE_KEY]?.apiKey || '';
+    const migratedKey = localKey || synced?.apiKey || '';
+    if (synced?.apiKey !== undefined) {
+      const { apiKey, ...nonSecret } = synced;
+      await Promise.all([
+        chrome.storage.sync.set({ [STORAGE_KEY]: nonSecret }),
+        chrome.storage.local.set({ [STORAGE_KEY]: { apiKey: migratedKey } })
+      ]);
+      config = { ...nonSecret, apiKey: migratedKey };
+    } else {
+      config = synced ? { ...synced, apiKey: migratedKey } : null;
+    }
     const ok = config && config.hostUrl && config.model;
     $configNotice.classList.toggle('hidden', ok);
     $('input-area').classList.toggle('hidden', !ok);
@@ -123,26 +140,43 @@
   // ── Tab tracking ──
 
   async function initTab() {
-    const data = await chrome.runtime.sendMessage({ type: 'GET_ACTIVE_TAB' });
-    const tab = data[SESSION_KEY];
-    if (tab?.id) switchToTab(tab.id, tab);
+    if (!Number.isInteger(panelTabId) || panelTabId <= 0) {
+      addMessage('error', 'This panel is not attached to a tab. Close it and open Fairy from the toolbar.');
+      return;
+    }
+    const data = await chrome.runtime.sendMessage({ type: 'GET_PANEL_TAB', tabId: panelTabId });
+    if (data?.tab) switchToTab(panelTabId, data.tab);
   }
 
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'session' && changes[SESSION_KEY]) {
-      const tab = changes[SESSION_KEY].newValue;
-      if (tab?.id && tab.id !== currentTabId) switchToTab(tab.id, tab);
+    if (area === 'session' && Number.isInteger(panelTabId) && panelTabId > 0 && changes[TAB_INFO_PREFIX + panelTabId]) {
+      const tab = changes[TAB_INFO_PREFIX + panelTabId].newValue;
+      if (tab) switchToTab(panelTabId, tab);
+    }
+    if (area === 'sync' && changes[SKILLS_KEY]) {
+      refreshSkillRegistry();
+      if (!$skillsPanel.classList.contains('hidden')) renderSkillsPanel();
+      if (slashMenuOpen) updateSlashMenu();
     }
   });
 
   function switchToTab(tabId, info) {
-    if (currentTabId === tabId) return;
+    if (tabId !== panelTabId) return;
+    if (currentTabId === tabId && currentTabInfo) {
+      const pageChanged = currentTabInfo?.url !== info?.url;
+      currentTabInfo = info;
+      updateTabBar(info);
+      if (pageChanged) refreshPageContent(tabId);
+      return;
+    }
     if (currentTabId != null) saveSession(currentTabId);
     currentTabId = tabId;
     currentTabInfo = info;
     loadSession(tabId);
     updateTabBar(info);
     refreshPageContent(tabId);
+    consumeContextActions(tabId);
+    updateShortcutState();
   }
 
   function updateTabBar(info) {
@@ -165,8 +199,10 @@
     const s = sessions.get(tabId);
     if (!s) return;
     const content = await chrome.runtime.sendMessage({ type: 'GET_PAGE_CONTENT', tabId });
-    if (content && !content.error) {
+    if (currentTabId === tabId && sessions.get(tabId) === s && content && !content.error) {
       s.pageContext = content;
+      currentTabInfo = { ...currentTabInfo, url: content.url, title: content.title };
+      updateTabBar(currentTabInfo);
     }
   }
 
@@ -233,21 +269,31 @@
   });
 
   function renderSessionPanel() {
-    $sessionList.innerHTML = '';
+    $sessionList.replaceChildren();
     for (const [tabId, s] of sessions) {
       if (s.chatHistory.length === 0) continue;
-      const userMsgs = s.chatHistory.filter(m => m.role === 'user');
-      const firstContent = userMsgs[0]?.content;
-      const previewText = Array.isArray(firstContent) ? (firstContent.find(p => p.type === 'text')?.text || '[image]') : firstContent;
-      const preview = previewText?.slice(0, 60) || 'Empty session';
-      const div = document.createElement('div');
-      div.className = 'session-item';
-      div.dataset.tabId = tabId;
-      div.innerHTML = `<span class="session-preview">${esc(preview)}</span><button class="session-delete" data-tabid="${tabId}" title="Delete">&times;</button>`;
-      $sessionList.appendChild(div);
+      const firstContent = s.chatHistory.find(message => message.role === 'user')?.content;
+      const previewText = Array.isArray(firstContent) ? (firstContent.find(part => part.type === 'text')?.text || '[image]') : firstContent;
+      const item = document.createElement('div');
+      item.className = 'session-item';
+      item.dataset.tabId = tabId;
+      const preview = document.createElement('span');
+      preview.className = 'session-preview';
+      preview.textContent = previewText?.slice(0, 60) || 'Empty session';
+      const remove = document.createElement('button');
+      remove.className = 'session-delete';
+      remove.dataset.tabid = tabId;
+      remove.title = 'Delete';
+      remove.setAttribute('aria-label', 'Delete session');
+      remove.textContent = '×';
+      item.append(preview, remove);
+      $sessionList.appendChild(item);
     }
-    if ($sessionList.children.length === 0) {
-      $sessionList.innerHTML = '<div class="session-empty">No saved sessions</div>';
+    if (!$sessionList.children.length) {
+      const empty = document.createElement('div');
+      empty.className = 'session-empty';
+      empty.textContent = 'No saved sessions';
+      $sessionList.appendChild(empty);
     }
   }
 
@@ -262,8 +308,7 @@
     }
     const item = e.target.closest('.session-item');
     if (item) {
-      const tabId = parseInt(item.dataset.tabId);
-      switchToTab(tabId, currentTabInfo);
+      $sessionPanel.classList.add('hidden');
     }
   });
 
@@ -468,11 +513,14 @@
     const runBtn = e.target.closest('.run-btn');
     if (runBtn) {
       const code = runBtn.dataset.code;
-      if (!code || !currentTabId) return;
+      const targetTabId = currentTabId;
+      const expectedOrigin = self.FAIRY_HELPERS.safePageOrigin(currentTabInfo?.url);
+      if (!code || !targetTabId || !expectedOrigin) return;
+      if (!confirm(`Run this AI-generated JavaScript on ${expectedOrigin}? It can read and change this page.`)) return;
       runBtn.disabled = true;
       runBtn.textContent = 'Running...';
       try {
-        const resp = await chrome.runtime.sendMessage({ type: 'EXECUTE_SCRIPT', tabId: currentTabId, code });
+        const resp = await chrome.runtime.sendMessage({ type: 'EXECUTE_SCRIPT', tabId: targetTabId, expectedOrigin, code });
         const resultDiv = addMessage('assistant', '');
         if (resp?.error) {
           resultDiv.className = 'message error';
@@ -482,8 +530,9 @@
           resultDiv.className = 'message assistant';
           renderAssistantContent(resultDiv, `\`\`\`\n${out}\n\`\`\``);
         }
-        const s = getOrCreateSession(currentTabId);
+        const s = getOrCreateSession(targetTabId);
         s.chatHistory.push({ role: 'assistant', content: resp?.error ? `Error: ${resp.error}` : `Result: ${JSON.stringify(resp?.result)}` });
+        saveSession(targetTabId);
       } catch (err) {
         addMessage('error', `Execution failed: ${err.message}`);
       } finally {
@@ -495,7 +544,7 @@
 
   // ── Inline-edit insert bar ──
 
-  function renderInsertBar(afterDiv, text, defaultMode, frameId) {
+  function renderInsertBar(afterDiv, text, defaultMode, frameId, targetTabId) {
     const bar = document.createElement('div');
     bar.className = 'insert-bar';
     const replaceBtn = document.createElement('button');
@@ -510,11 +559,15 @@
     scrollToBottom();
 
     const doInsert = async (mode, btn) => {
-      if (!currentTabId) return;
+      if (!targetTabId || currentTabId !== targetTabId) {
+        btn.textContent = 'Switch back to the source tab';
+        btn.classList.add('insert-error');
+        return;
+      }
       bar.querySelectorAll('button').forEach(b => b.disabled = true);
       btn.textContent = 'Inserting...';
       try {
-        const resp = await chrome.runtime.sendMessage({ type: 'WRITEBACK', tabId: currentTabId, frameId, text, mode });
+        const resp = await chrome.runtime.sendMessage({ type: 'WRITEBACK', tabId: targetTabId, frameId, text, mode });
         if (resp?.error) {
           btn.textContent = `Error: ${resp.error}`;
           btn.classList.add('insert-error');
@@ -533,8 +586,8 @@
 
   // ── Send message ──
 
-  function buildMessages() {
-    const s = getOrCreateSession(currentTabId);
+  function buildMessages(tabId) {
+    const s = getOrCreateSession(tabId);
     const sysParts = [SYSTEM_PROMPT];
     if (config?.instruction) {
       sysParts.push(`Additional instructions: ${config.instruction}`);
@@ -550,34 +603,36 @@
   }
 
   async function sendMessage(userText, opts = {}) {
-    if (isStreaming || !userText.trim() || !config) return;
-    isStreaming = true;
+    if (activeRequest || !userText.trim() || !config || !currentTabId) return;
+    const request = { id: crypto.randomUUID(), tabId: currentTabId, session: getOrCreateSession(currentTabId), controller: new AbortController() };
+    activeRequest = request;
     $sendBtn.disabled = true;
     updateShortcutState();
 
-    const s = getOrCreateSession(currentTabId);
+    const s = request.session;
     const userEntry = opts.imageUrl
       ? { role: 'user', content: [{ type: 'text', text: userText }, { type: 'image_url', image_url: { url: opts.imageUrl } }] }
       : { role: 'user', content: userText };
     s.chatHistory.push(userEntry);
     addMessage('user', opts.imageUrl ? `${userText}\n[image]` : userText);
 
-    const messages = buildMessages();
+    const messages = buildMessages(request.tabId);
     const assistantDiv = addMessage('assistant', '');
     assistantDiv.classList.add('streaming');
 
-    abortController = new AbortController();
     let fullContent = '';
 
     try {
       const headers = { 'Content-Type': 'application/json' };
       if (config.apiKey) headers['Authorization'] = `Bearer ${config.apiKey}`;
 
-      const response = await fetch(`${config.hostUrl}/v1/chat/completions`, {
+      const endpoint = self.FAIRY_HELPERS.normalizeEndpoint(config.hostUrl);
+      if (!endpoint) throw new Error('Use HTTPS, or HTTP only for localhost/loopback');
+      const response = await fetch(`${endpoint}/v1/chat/completions`, {
         method: 'POST',
         headers,
         body: JSON.stringify({ model: config.model, messages, stream: true }),
-        signal: abortController.signal
+        signal: request.controller.signal
       });
 
       if (!response.ok) throw new Error(`${response.status}: ${await response.text()}`);
@@ -601,18 +656,21 @@
             const delta = JSON.parse(payload).choices?.[0]?.delta?.content;
             if (delta) {
               fullContent += delta;
-              assistantDiv.innerHTML = '';
-              renderAssistantContent(assistantDiv, fullContent);
-              scrollToBottom();
+              if (activeRequest === request && currentTabId === request.tabId && sessions.get(request.tabId) === request.session) {
+                assistantDiv.innerHTML = '';
+                renderAssistantContent(assistantDiv, fullContent);
+                scrollToBottom();
+              }
             }
           } catch { /* skip malformed */ }
         }
       }
 
+      if (sessions.get(request.tabId) !== request.session) return;
       s.chatHistory.push({ role: 'assistant', content: fullContent });
-      saveSession(currentTabId);
-      if (opts.editMode && fullContent.trim()) {
-        renderInsertBar(assistantDiv, fullContent.trim(), opts.editMode, opts.frameId);
+      saveSession(request.tabId);
+      if (currentTabId === request.tabId && opts.editMode && fullContent.trim()) {
+        renderInsertBar(assistantDiv, fullContent.trim(), opts.editMode, opts.frameId, request.tabId);
       }
     } catch (err) {
       if (err.name !== 'AbortError') {
@@ -621,11 +679,13 @@
       }
     } finally {
       assistantDiv.classList.remove('streaming');
-      isStreaming = false;
-      $sendBtn.disabled = false;
-      abortController = null;
+      if (activeRequest === request) activeRequest = null;
+      $sendBtn.disabled = Boolean(activeRequest);
       updateShortcutState();
-      $userInput.focus();
+      if (currentTabId === request.tabId) {
+        $userInput.focus();
+        consumeContextActions(request.tabId);
+      }
     }
   }
 
@@ -645,7 +705,7 @@
       btn.className = 'shortcut-btn';
       btn.textContent = sc.label;
       btn.addEventListener('click', () => {
-        if (isStreaming) return;
+        if (activeRequest) return;
         sendMessage(sc.prompt);
       });
       shortcutBtns.push(btn);
@@ -734,7 +794,7 @@
           btn.className = 'skills-item-btn';
           btn.textContent = skill.label;
           btn.addEventListener('click', () => {
-            if (isStreaming) return;
+            if (activeRequest) return;
             closeSkillsPanel();
             $userInput.value = '/' + skill.label + ' ';
             autoResize();
@@ -767,7 +827,7 @@
             btn.className = 'skills-item-btn';
             btn.textContent = skill.label;
             btn.addEventListener('click', () => {
-              if (isStreaming) return;
+              if (activeRequest) return;
               closeSkillsPanel();
               $userInput.value = '/' + skill.label + ' ';
               autoResize();
@@ -786,10 +846,10 @@
 
   function updateShortcutState() {
     for (const btn of shortcutBtns) {
-      btn.disabled = isStreaming;
+      btn.disabled = Boolean(activeRequest);
     }
     for (const btn of skillsBtns) {
-      btn.disabled = isStreaming;
+      btn.disabled = Boolean(activeRequest);
     }
   }
 
@@ -913,7 +973,7 @@
   function handleSend() {
     closeSlashMenu();
     const text = $userInput.value;
-    if (!text.trim() || isStreaming) return;
+    if (!text.trim() || activeRequest) return;
     $userInput.value = '';
     autoResize();
     const match = matchSlashSkill(text);
@@ -1005,13 +1065,25 @@
     if (prompt) sendMessage(prompt);
   }
 
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'session' && changes.fairy_context_action) {
-      const action = changes.fairy_context_action.newValue;
-      if (action) {
-        chrome.storage.session.remove('fairy_context_action');
-        handleContextMenuAction(action);
+  async function consumeContextActions(tabId) {
+    if (!tabId || tabId !== currentTabId || activeRequest || consumingContextTabs.has(tabId)) return;
+    consumingContextTabs.add(tabId);
+    try {
+      while (tabId === currentTabId && !activeRequest) {
+        const response = await chrome.runtime.sendMessage({ type: 'PEEK_CONTEXT_ACTION', tabId });
+        const action = response?.action;
+        if (!action || action.tabId !== tabId || tabId !== currentTabId) break;
+        await handleContextMenuAction(action);
+        await chrome.runtime.sendMessage({ type: 'ACK_CONTEXT_ACTION', tabId, actionId: action.id });
       }
+    } finally {
+      consumingContextTabs.delete(tabId);
+    }
+  }
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'session' && currentTabId && changes[CONTEXT_PREFIX + currentTabId]?.newValue) {
+      consumeContextActions(currentTabId);
     }
   });
 
@@ -1021,13 +1093,9 @@
     renderShortcuts();
     refreshSkillRegistry();
     await initTab();
-    const data = await chrome.storage.session.get('fairy_context_action');
-    if (data.fairy_context_action) {
-      chrome.storage.session.remove('fairy_context_action');
-      handleContextMenuAction(data.fairy_context_action);
-    }
+    await consumeContextActions(currentTabId);
   });
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'sync' && changes[STORAGE_KEY]) loadConfig();
+    if ((area === 'sync' || area === 'local') && changes[STORAGE_KEY]) loadConfig();
   });
 })();
