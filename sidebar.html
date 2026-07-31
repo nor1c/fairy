@@ -51,7 +51,8 @@
     <div id="skills-panel" class="hidden"></div>
 
     <div id="input-area">
-      <textarea id="user-input" placeholder="Type a message..." rows="1"></textarea>
+      <div id="slash-menu" class="hidden" role="listbox" aria-label="Skill suggestions"></div>
+      <textarea id="user-input" placeholder="Type a message..." rows="1" aria-autocomplete="list" aria-controls="slash-menu"></textarea>
       <button id="send-btn" title="Send">
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
           <path d="M12 19V5M5 12l7-7 7 7"/>

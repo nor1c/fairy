@@ -40,6 +40,40 @@
 
   const ADVANCED_SKILLS = self.FAIRY_BUILTIN_SKILLS || [];
 
+  // Flat registry of every skill (built-in + custom), used for /slash commands.
+  // Sorted longest-label-first so multi-word names match greedily.
+  let skillRegistry = [];
+
+  function refreshSkillRegistry() {
+    const flat = [];
+    for (const cat of ADVANCED_SKILLS) {
+      for (const skill of cat.items) flat.push({ label: skill.label, prompt: skill.prompt });
+    }
+    chrome.storage.sync.get(SKILLS_KEY).then(data => {
+      for (const skill of data[SKILLS_KEY] || []) {
+        if (skill?.label && skill?.prompt) flat.push({ label: skill.label, prompt: skill.prompt });
+      }
+      flat.sort((a, b) => b.label.length - a.label.length);
+      skillRegistry = flat;
+    });
+  }
+
+  // Parse "/skill name some argument" → { prompt, arg, label } or null.
+  function matchSlashSkill(input) {
+    const text = input.trim();
+    if (!text.startsWith('/')) return null;
+    const body = text.slice(1);
+    const lower = body.toLowerCase();
+    for (const skill of skillRegistry) {
+      const name = skill.label.toLowerCase();
+      if (lower === name) return { prompt: skill.prompt, arg: '', label: skill.label };
+      if (lower.startsWith(name + ' ')) {
+        return { prompt: skill.prompt, arg: body.slice(name.length).trim(), label: skill.label };
+      }
+    }
+    return null;
+  }
+
   const $ = id => document.getElementById(id);
   const $messages = $('messages');
   const $chatContainer = $('chat-container');
@@ -52,6 +86,7 @@
   const $tabFavicon = $('tab-favicon');
   const $tabTitle = $('tab-title');
   const $refreshContentBtn = $('refresh-content-btn');
+  const $slashMenu = $('slash-menu');
 
   const $sessionBtn = $('session-btn');
   const $sessionPanel = $('session-panel');
@@ -65,6 +100,10 @@
   let isStreaming = false;
   let abortController = null;
   let injectEnabled = true;
+  let slashMenuOpen = false;
+  let slashMenuItems = [];
+  let slashMenuIndex = 0;
+  let lastSlashQuery = null;
 
   // ── Config ──
 
@@ -697,7 +736,9 @@
           btn.addEventListener('click', () => {
             if (isStreaming) return;
             closeSkillsPanel();
-            sendMessage(skill.prompt);
+            $userInput.value = '/' + skill.label + ' ';
+            autoResize();
+            $userInput.focus();
           });
           skillsBtns.push(btn);
           grid.appendChild(btn);
@@ -728,7 +769,9 @@
             btn.addEventListener('click', () => {
               if (isStreaming) return;
               closeSkillsPanel();
-              sendMessage(skill.prompt);
+              $userInput.value = '/' + skill.label + ' ';
+              autoResize();
+              $userInput.focus();
             });
             skillsBtns.push(btn);
             grid.appendChild(btn);
@@ -752,18 +795,144 @@
 
   $skillsOverlay.addEventListener('click', closeSkillsPanel);
 
+  // ── Slash skill menu ──
+
+  function getSlashQuery() {
+    const v = $userInput.value;
+    if (!v.startsWith('/')) return null;
+    const after = v.slice(1);
+    if (/[\s\n\t]/.test(after)) return null;
+    return after.toLowerCase();
+  }
+
+  function computeSlashItems(query) {
+    const out = [];
+    for (const skill of skillRegistry) {
+      const lower = skill.label.toLowerCase();
+      let rank;
+      if (query === '') rank = 1;
+      else if (lower.startsWith(query)) rank = 0;
+      else if (lower.includes(query)) rank = 1;
+      else continue;
+      out.push({ label: skill.label, prompt: skill.prompt, rank });
+    }
+    out.sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label));
+    return out.slice(0, 50);
+  }
+
+  function openSlashMenu() {
+    slashMenuOpen = true;
+    $slashMenu.classList.remove('hidden');
+  }
+
+  function closeSlashMenu() {
+    slashMenuOpen = false;
+    $slashMenu.classList.add('hidden');
+    $slashMenu.innerHTML = '';
+    slashMenuItems = [];
+    slashMenuIndex = 0;
+    lastSlashQuery = null;
+    $userInput.removeAttribute('aria-activedescendant');
+  }
+
+  function renderSlashMenu() {
+    $slashMenu.innerHTML = '';
+    slashMenuItems.forEach((item, i) => {
+      const row = document.createElement('div');
+      row.className = 'slash-item' + (i === slashMenuIndex ? ' active' : '');
+      row.setAttribute('role', 'option');
+      row.id = 'slash-item-' + i;
+      row.dataset.index = String(i);
+      row.setAttribute('aria-selected', i === slashMenuIndex ? 'true' : 'false');
+      const label = document.createElement('span');
+      label.className = 'slash-item-label';
+      label.textContent = item.label;
+      row.appendChild(label);
+      const hintText = (item.prompt || '').replace(/\s+/g, ' ').trim();
+      if (hintText) {
+        const hint = document.createElement('span');
+        hint.className = 'slash-item-hint';
+        hint.textContent = hintText.length > 60 ? hintText.slice(0, 60) + '…' : hintText;
+        row.appendChild(hint);
+      }
+      $slashMenu.appendChild(row);
+    });
+    const active = $slashMenu.children[slashMenuIndex];
+    if (active) {
+      $userInput.setAttribute('aria-activedescendant', active.id);
+      active.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function updateSlashMenu() {
+    const q = getSlashQuery();
+    if (q === null) { closeSlashMenu(); return; }
+    const items = computeSlashItems(q);
+    if (items.length === 0) { closeSlashMenu(); return; }
+    if (q !== lastSlashQuery) slashMenuIndex = 0;
+    lastSlashQuery = q;
+    slashMenuItems = items;
+    if (slashMenuIndex >= items.length) slashMenuIndex = 0;
+    openSlashMenu();
+    renderSlashMenu();
+  }
+
+  function moveSlashSelection(delta) {
+    const n = slashMenuItems.length;
+    if (n === 0) return;
+    slashMenuIndex = (slashMenuIndex + delta + n) % n;
+    renderSlashMenu();
+  }
+
+  function commitSlashMenu(idx) {
+    const item = slashMenuItems[idx];
+    if (!slashMenuOpen || !item) return;
+    $userInput.value = '/' + item.label + ' ';
+    closeSlashMenu();
+    autoResize();
+    $userInput.focus();
+    const end = $userInput.value.length;
+    $userInput.selectionStart = $userInput.selectionEnd = end;
+  }
+
+  $slashMenu.addEventListener('mousedown', e => {
+    const row = e.target.closest('.slash-item');
+    if (!row) return;
+    e.preventDefault();
+    commitSlashMenu(Number(row.dataset.index));
+  });
+
+  document.addEventListener('mousedown', e => {
+    if (!slashMenuOpen) return;
+    if ($slashMenu.contains(e.target) || e.target === $userInput) return;
+    closeSlashMenu();
+  });
+
   // ── Input handling ──
 
   function handleSend() {
+    closeSlashMenu();
     const text = $userInput.value;
     if (!text.trim() || isStreaming) return;
     $userInput.value = '';
     autoResize();
+    const match = matchSlashSkill(text);
+    if (match) {
+      sendMessage(match.arg ? `${match.prompt}\n\n"${match.arg}"` : match.prompt);
+      return;
+    }
     sendMessage(text);
   }
 
   $sendBtn.addEventListener('click', handleSend);
   $userInput.addEventListener('keydown', e => {
+    if (slashMenuOpen) {
+      if (e.key === 'ArrowDown') { e.preventDefault(); moveSlashSelection(1);  return; }
+      if (e.key === 'ArrowUp')   { e.preventDefault(); moveSlashSelection(-1); return; }
+      if (e.key === 'Enter')     { e.preventDefault(); commitSlashMenu(slashMenuIndex); return; }
+      if (e.key === 'Tab')       { e.preventDefault(); commitSlashMenu(slashMenuIndex); return; }
+      if (e.key === 'Escape')    { e.preventDefault(); closeSlashMenu(); return; }
+    }
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); }
   });
 
@@ -771,7 +940,7 @@
     $userInput.style.height = 'auto';
     $userInput.style.height = Math.min($userInput.scrollHeight, 120) + 'px';
   }
-  $userInput.addEventListener('input', autoResize);
+  $userInput.addEventListener('input', () => { autoResize(); updateSlashMenu(); });
 
   // ── Context menu action handler ──
 
@@ -850,6 +1019,7 @@
 
   loadConfig().then(async () => {
     renderShortcuts();
+    refreshSkillRegistry();
     await initTab();
     const data = await chrome.storage.session.get('fairy_context_action');
     if (data.fairy_context_action) {
